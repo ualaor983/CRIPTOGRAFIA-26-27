@@ -19,32 +19,41 @@ python -m pip install -e .
 
 ## Ejecucion
 
+Version normal y version con el registro de todo el proceso (claves generadas,
+comunicaciones entre entidades, almacen de certificados, firmas de ficheros):
+
 ```bash
 python -m evoting
+python -m evoting --logs
 ```
 
-Demostracion por consola (10 votos, recuento y verificacion):
+Demostracion por consola (10 votos, recuento y verificacion), con o sin registro:
 
 ```bash
 python -m evoting.ui.console
+python -m evoting.ui.console --logs
 ```
 
-## Criptografia (estado: Actividad 4)
+## Criptografia (estado: Actividad 5)
 
-- **Esquema de voto** Borrell-Rifa en Z_p. El primo `p` (128 bits) se genera al
-  azar con Miller-Rabin cada vez que se prepara una eleccion (`crypto/primes.py`).
-- **Administrador = Entidad Certificadora.** Crea el par de claves Kyber de cada
-  participante (SKGA, Recoleccion, Recuento y votantes), se lo entrega y publica
-  las claves publicas en `data/directorio.json`. Solo guarda su propio par.
-- **Comunicaciones:** el emisor encapsula con Kyber (ML-KEM-768, `crypto/kyber.py`)
-  una clave AES-256 nueva para la clave publica del receptor; el mensaje va con
-  AES-256-GCM. Cada comunicacion y cada sentido usan una clave distinta.
-- **Urna y censo:** la fila de control y las marcas del censo se cifran con la
-  clave de la urna `Kb` (AES-256-GCM).
-- Pendiente: firmas y certificados firmados (Dilithium) y reparto de `Kb` (SKRA).
-
-Ficheros publicos que se escriben en `data/`: `codigos.json` (`p`, C_Si, C_No),
-`directorio.json`, `censo.json` y `urna.json`.
+- **Esquema de voto** Borrell-Rifa en Z_p; `p` (128 bits) se genera con Miller-Rabin
+  en cada eleccion (`crypto/primes.py`).
+- **Administrador = Entidad Certificadora.** Tiene un par Kyber y un par Dilithium.
+  Crea los dos pares de cada entidad, guarda sus claves privadas en `keys/` cifradas
+  con **su** clave publica Kyber (`services/keystore.py`) y se las entrega abriendolas
+  con su clave privada. Emite un certificado por entidad firmado con su clave
+  Dilithium (`services/certificates.py`) y publica el almacen en `data/certificados.json`.
+- **Canales** (`services/channel.py`, `services/network.py`): Kyber (ML-KEM-768) solo
+  al abrir el canal de cada pareja, con la apertura firmada; HKDF-SHA256 saca una
+  clave AES-256 por sentido y se reutiliza. Cada mensaje va con AES-256-GCM, numero de
+  secuencia y firma Dilithium (ML-DSA-65) del emisor.
+- **Kb** la genera el SKGA con las aportaciones de la junta y la reparte con
+  **Shamir** 3 de 4 (`crypto/shamir.py`, implementado desde cero, Z_q con q = 2^521 - 1).
+  Al acabar, el **SKRA** la recupera por interpolacion de Lagrange con el acuerdo de al
+  menos 3 de los 4 miembros de la junta y se la pasa al Recuento.
+- **Integridad**: cada fichero critico (`certificados`, `codigos`, `censo`, `urna`) lo
+  firma la entidad autorizada a escribirlo; las firmas van en `data/firmas.json` y se
+  comprueban antes de cada lectura y al final (`services/integrity.py`).
 
 ## Estructura
 
