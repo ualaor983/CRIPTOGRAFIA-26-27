@@ -1,33 +1,40 @@
-"""Ventana principal de la votacion: urna y censo publicos, y acciones del ciclo.
+"""Ventana principal de la votacion: urna, censo, certificados, integridad y acciones.
 
 Sin criptografia ni E/S: todo viene de ``ElectionService`` ya en texto. Los botones
 se habilitan segun ``allowed_actions()``; la ventana no decide nada del dominio.
+Con ``show_logs`` anade abajo el registro de todo lo que pasa en el proceso.
 """
 
 from __future__ import annotations
+
+import logging
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QBrush, QColor, QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QPlainTextEdit,
     QPushButton,
     QRadioButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from evoting.core.errors import DomainError
+from evoting.services import log
 from evoting.services.election import Action, ElectionService, ElectionSnapshot, Option
-from evoting.ui.theme import PUBLIC, SECRET
+from evoting.ui.theme import FAILURE, PUBLIC, SECRET
 
 WINDOW_TITLE = "Votación Borrell-Rifa"
 EMPTY_TEXT = (
@@ -44,6 +51,8 @@ RESULT_EMPTY = "El resultado aparecerá aquí cuando se recuente la urna."
 PICK_OPTION = "Elige una opción: Sí, No o En blanco."
 VERIFY_OK = "Tu voto está en la urna y se contó como emitiste."
 VERIFY_FAILED = "Tu voto no está en la urna o no se contó como emitiste."
+INTEGRITY_OK = "Todos los ficheros críticos conservan una firma válida."
+INTEGRITY_FAILED = "Hay ficheros alterados: revisa la pestaña Integridad."
 CELL_CHARS = 16
 MONO_FAMILIES = ["Cascadia Mono", "Consolas"]
 
@@ -61,13 +70,25 @@ def _cell(text: str, color: str | None = None, mono: bool = True) -> QTableWidge
     return item
 
 
-class VotingWindow(QMainWindow):
-    """Ventana principal: fase, acciones, urna, censo y aviso en linea."""
+class _PanelHandler(logging.Handler):
+    """Lleva cada evento del logger ``evoting`` al panel de registro de la ventana."""
 
-    def __init__(self, service: ElectionService) -> None:
+    def __init__(self, panel: QPlainTextEdit) -> None:
+        super().__init__()
+        self._panel = panel
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._panel.appendPlainText(self.format(record))
+
+
+class VotingWindow(QMainWindow):
+    """Ventana principal: fase, acciones, urna, censo, certificados, integridad y avisos."""
+
+    def __init__(self, service: ElectionService, show_logs: bool = False) -> None:
         super().__init__()
         self._service = service
         self._option_values: dict[QRadioButton, Option] = {}
+        self._approvals: dict[str, QCheckBox] = {}
         self.setWindowTitle(WINDOW_TITLE)
         self.setMinimumSize(1100, 720)
 
@@ -100,7 +121,15 @@ class VotingWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setChildrenCollapsible(False)
         splitter.setSizes([680, 420])
-        layout.addWidget(splitter, stretch=1)
+        if show_logs:
+            vertical = QSplitter(Qt.Orientation.Vertical)
+            vertical.addWidget(splitter)
+            vertical.addWidget(self._build_log_panel())
+            vertical.setChildrenCollapsible(False)
+            vertical.setSizes([460, 240])
+            layout.addWidget(vertical, stretch=1)
+        else:
+            layout.addWidget(splitter, stretch=1)
         layout.addWidget(self._build_result_panel())
 
         note = QLabel(LOSS_NOTE)
@@ -141,11 +170,18 @@ class VotingWindow(QMainWindow):
         self._close_button = self._button(
             "Cerrar votación", "closeButton", lambda: self._act(self._service.close)
         )
-        self._count_button = self._button(
-            "Recontar", "countButton", lambda: self._act(self._service.count)
-        )
-        for button in (self._vote_button, self._close_button, self._count_button):
+        self._count_button = self._button("Recontar", "countButton", self._count)
+        for button in (self._vote_button, self._close_button):
             bar.addWidget(button)
+        bar.addSpacing(16)
+        bar.addWidget(QLabel("Aprueba la junta"))
+        for name in ("M1", "M2", "M3", "M4"):
+            box = QCheckBox(name)
+            box.setObjectName(f"approve{name}")
+            box.setChecked(True)
+            self._approvals[name] = box
+            bar.addWidget(box)
+        bar.addWidget(self._count_button)
         bar.addStretch(1)
         return bar
 
@@ -180,6 +216,10 @@ class VotingWindow(QMainWindow):
         self._verify_result.setObjectName("verifyResult")
         self._verify_result.setWordWrap(True)
         bar.addWidget(self._verify_result, stretch=1)
+        self._integrity_button = self._button(
+            "Comprobar ficheros", "integrityButton", self._check_integrity
+        )
+        bar.addWidget(self._integrity_button)
         return bar
 
     def _build_result_panel(self) -> QFrame:
@@ -216,31 +256,53 @@ class VotingWindow(QMainWindow):
         self._prime_label.setObjectName("primeLabel")
         self._prime_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         column.addWidget(self._prime_label)
+        self._traffic_label = QLabel()
+        self._traffic_label.setObjectName("trafficLabel")
+        column.addWidget(self._traffic_label)
         self._urn_table = self._table("urnTable")
         column.addWidget(self._urn_table, stretch=1)
         return panel
 
     def _build_side_panel(self) -> QWidget:
+        self._tabs = QTabWidget()
+        self._tabs.setObjectName("sideTabs")
+        self._tabs.setMinimumWidth(420)
+        self._census_table = self._side_table(
+            "censusTable", ["Id", "Nombre", "Mesa", "Marca"]
+        )
+        self._certs_table = self._side_table(
+            "certsTable",
+            ["Nº", "Sujeto", "Rol", "Kyber (SHA-256)", "Dilithium (SHA-256)", "Caduca"],
+        )
+        self._integrity_table = self._side_table(
+            "integrityTable", ["Fichero", "Firmante", "Versión", "Estado"]
+        )
+        self._tabs.addTab(self._census_table, "Censo")
+        self._tabs.addTab(self._certs_table, "Certificados")
+        self._tabs.addTab(self._integrity_table, "Integridad")
+        return self._tabs
+
+    def _side_table(self, name: str, headers: list[str]) -> QTableWidget:
+        table = self._table(name)
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().hide()
+        return table
+
+    def _build_log_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setMinimumWidth(420)
         column = QVBoxLayout(panel)
         column.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("Censo")
+        title = QLabel("Registro del proceso")
         title.setObjectName("sectionTitle")
         column.addWidget(title)
-        self._census_table = self._table("censusTable")
-        self._census_table.setColumnCount(4)
-        self._census_table.setHorizontalHeaderLabels(["Id", "Nombre", "Mesa", "Marca"])
-        self._census_table.verticalHeader().hide()
-        column.addWidget(self._census_table, stretch=1)
-        keys_title = QLabel("Directorio de claves públicas (Kyber)")
-        keys_title.setObjectName("sectionTitle")
-        column.addWidget(keys_title)
-        self._keys_table = self._table("keysTable")
-        self._keys_table.setColumnCount(2)
-        self._keys_table.setHorizontalHeaderLabels(["Participante", "Huella SHA-256"])
-        self._keys_table.verticalHeader().hide()
-        column.addWidget(self._keys_table, stretch=1)
+        self._log_panel = QPlainTextEdit()
+        self._log_panel.setObjectName("logPanel")
+        self._log_panel.setReadOnly(True)
+        self._log_panel.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._log_panel.setMaximumBlockCount(5000)
+        column.addWidget(self._log_panel, stretch=1)
+        log.enable(_PanelHandler(self._log_panel))
         return panel
 
     def _show_notice(self, text: str, failure: bool = True) -> None:
@@ -286,6 +348,23 @@ class VotingWindow(QMainWindow):
         self._verify_result.clear()
         self._refresh()
 
+    def _count(self) -> None:
+        approved = [name for name, box in self._approvals.items() if box.isChecked()]
+        self._act(lambda: self._service.count(approved))
+
+    def _check_integrity(self) -> None:
+        self._notice.hide()
+        try:
+            rows = self._service.check_integrity()
+        except DomainError as error:
+            self._show_notice(str(error))
+            return
+        self._fill_integrity(rows)
+        ok = all(row.ok for row in rows)
+        self._show_notice(INTEGRITY_OK if ok else INTEGRITY_FAILED, failure=not ok)
+        if not ok:
+            self._tabs.setCurrentWidget(self._integrity_table)
+
     def _verify(self) -> None:
         voter = self._verify_combo.currentText()
         self._notice.hide()
@@ -319,6 +398,9 @@ class VotingWindow(QMainWindow):
         self._vote_button.setEnabled(Action.VOTE in actions)
         self._close_button.setEnabled(Action.CLOSE in actions)
         self._count_button.setEnabled(Action.COUNT in actions)
+        for box in self._approvals.values():
+            box.setEnabled(Action.COUNT in actions)
+        self._integrity_button.setEnabled(Action.PREPARE not in actions)
         self._voter_combo.setEnabled(Action.VOTE in actions)
         for radio in self._option_values:
             radio.setEnabled(Action.VOTE in actions)
@@ -336,7 +418,15 @@ class VotingWindow(QMainWindow):
         self._prime_label.setText(f"Primo p de esta elección: {snapshot.prime}")
         self._fill_urn(snapshot)
         self._fill_census(snapshot)
-        self._fill_keys(snapshot)
+        self._fill_certs(snapshot)
+        self._traffic_label.setText(
+            f"Canales abiertos con Kyber: {snapshot.handshakes}. "
+            f"Mensajes cifrados y firmados: {snapshot.messages}."
+        )
+        try:
+            self._fill_integrity(self._service.check_integrity())
+        except DomainError as error:
+            self._show_notice(str(error))
         self._fill_combo(self._voter_combo, self._service.voter_ids())
         receipts = self._service.receipt_ids()
         self._fill_combo(self._verify_combo, receipts)
@@ -361,7 +451,9 @@ class VotingWindow(QMainWindow):
         self._urn_table.setRowCount(0)
         self._urn_table.setColumnCount(0)
         self._census_table.setRowCount(0)
-        self._keys_table.setRowCount(0)
+        self._certs_table.setRowCount(0)
+        self._integrity_table.setRowCount(0)
+        self._traffic_label.clear()
         self._prime_label.clear()
         self._result_text.setText(RESULT_EMPTY)
         self._voter_combo.clear()
@@ -405,11 +497,28 @@ class VotingWindow(QMainWindow):
             table.resizeColumnToContents(column)
         table.horizontalHeader().setStretchLastSection(True)
 
-    def _fill_keys(self, snap: ElectionSnapshot) -> None:
-        table = self._keys_table
-        table.setRowCount(len(snap.directory))
-        for r, entry in enumerate(snap.directory):
-            table.setItem(r, 0, _cell(entry.name, mono=False))
-            table.setItem(r, 1, _cell(entry.fingerprint, PUBLIC))
-        table.resizeColumnToContents(0)
+    def _fill_certs(self, snap: ElectionSnapshot) -> None:
+        table = self._certs_table
+        table.setRowCount(len(snap.certificates))
+        for r, cert in enumerate(snap.certificates):
+            table.setItem(r, 0, _cell(cert.serial, mono=False))
+            table.setItem(r, 1, _cell(cert.subject, mono=False))
+            table.setItem(r, 2, _cell(cert.role, mono=False))
+            table.setItem(r, 3, _cell(cert.kyber_fingerprint, PUBLIC))
+            table.setItem(r, 4, _cell(cert.dilithium_fingerprint, PUBLIC))
+            table.setItem(r, 5, _cell(cert.valid_until, mono=False))
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+
+    def _fill_integrity(self, rows: tuple) -> None:
+        table = self._integrity_table
+        table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            table.setItem(r, 0, _cell(row.name, mono=False))
+            table.setItem(r, 1, _cell(row.signer, mono=False))
+            table.setItem(r, 2, _cell(row.version, mono=False))
+            state = _cell(row.reason, None if row.ok else FAILURE, mono=False)
+            state.setToolTip(row.reason)
+            table.setItem(r, 3, state)
+        table.resizeColumnsToContents()
         table.horizontalHeader().setStretchLastSection(True)

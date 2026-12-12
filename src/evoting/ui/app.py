@@ -10,6 +10,7 @@ import sys
 
 from PyQt6.QtWidgets import QApplication
 
+from evoting.services import log
 from evoting.services.election import ElectionService
 from evoting.ui.theme import FAILURE, INK, MONO_FONT, PAPER, PUBLIC, SURFACE, UI_FONT
 from evoting.ui.voting_window import VotingWindow
@@ -68,6 +69,22 @@ QRadioButton::indicator:disabled {{
 QRadioButton::indicator:focus {{ border: 2px solid {PUBLIC}; }}
 QRadioButton:disabled {{ color: #7B8590; }}
 QLabel[role="failure"] {{ color: {FAILURE}; font-weight: 600; }}
+QTabWidget::pane {{ border: 1px solid {INK}; background: {SURFACE}; top: -1px; }}
+QTabBar::tab {{
+    background: {PAPER}; border: 1px solid {INK}; padding: 4px 14px; margin-right: 2px;
+}}
+QTabBar::tab:selected {{ background: {SURFACE}; border-bottom-color: {SURFACE}; }}
+QTabBar::tab:focus {{ color: {PUBLIC}; }}
+QPlainTextEdit#logPanel {{
+    background: {INK}; color: {PAPER}; border: 1px solid {INK};
+    font-family: {MONO_FONT}; font-size: 9pt;
+}}
+QCheckBox::indicator {{
+    width: 12px; height: 12px; background: {SURFACE}; border: 1px solid {INK};
+}}
+QCheckBox::indicator:checked {{ background: {PUBLIC}; }}
+QCheckBox::indicator:disabled {{ background: {PAPER}; border: 1px solid #7B8590; }}
+QCheckBox:disabled {{ color: #7B8590; }}
 """
 
 
@@ -79,9 +96,14 @@ def create_application(argv: list[str]) -> QApplication:
     return application
 
 
-def run() -> int:
-    """Crea la aplicacion, abre la ventana y devuelve el codigo de salida de Qt."""
+def run(show_logs: bool = False) -> int:
+    """Crea la aplicacion, abre la ventana y devuelve el codigo de salida de Qt.
+
+    ``show_logs``: version con el registro del proceso en la ventana y en consola.
+    """
     application = create_application(sys.argv)
-    window = VotingWindow(ElectionService())
+    if show_logs:
+        log.enable()
+    window = VotingWindow(ElectionService(), show_logs)
     window.show()
     return application.exec()
